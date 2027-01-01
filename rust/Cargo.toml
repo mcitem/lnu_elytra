@@ -1,0 +1,34 @@
+[package]
+name = "rust_lib_lnu_elytra"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+lnu-elytra = { version = "1.0.0", features = [
+    "__flutter",
+    "converter",
+    "reqwest_cookie_store",
+    "tracing",
+] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = [
+    "registry",
+    "std",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.5"
+ndk-context = "0.1.1"
+rustls-platform-verifier = "0.7.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

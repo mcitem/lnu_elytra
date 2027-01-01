@@ -1,0 +1,28 @@
+pluginManagement {
+    val flutterSdkPath =
+        run {
+            val properties = java.util.Properties()
+            file("local.properties").inputStream().use { properties.load(it) }
+            val flutterSdkPath = properties.getProperty("flutter.sdk")
+            require(flutterSdkPath != null) { "flutter.sdk not set in local.properties" }
+            flutterSdkPath
+        }
+
+    includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
+
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+plugins {
+    id("dev.flutter.flutter-plugin-loader") version "1.0.0"
+    id("com.android.application") version "9.3.3" apply false
+    // Declared here (apply false) so Flutter Gradle Plugin resolves Kotlin 2.4.21
+    // instead of falling back to its bundled 2.4.10.
+    id("org.jetbrains.kotlin.android") version "2.4.21" apply false
+}
+
+include(":app")
