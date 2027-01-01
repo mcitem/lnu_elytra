@@ -61,12 +61,15 @@ class _AutoGrabTabState extends State<AutoGrabTab>
       _isPipeline ? _session.pipelineScheduledOpenAt : _session.scheduledOpenAt;
   bool get _hasStartTime => _scheduledOpenAt?.isAfter(DateTime.now()) ?? false;
   final _drafts = InlineTaskDraftStore();
-  final _interval = TextEditingController(text: '$minRetryIntervalMs');
+  late final _interval = TextEditingController(
+    text: '${_controller.retryIntervalMs}',
+  );
   final _scroll = ScrollController();
   final _advanced = ExpansibleController();
 
   bool _advancedExpanded = false;
-  GrabStrategy _strategy = GrabStrategy.parallel;
+  late GrabStrategy _strategy = _controller.strategy;
+  late int _lastRestoreVersion = _controller.restoreVersion;
 
   bool get _isPipeline => widget.pipelineMode;
 
@@ -75,8 +78,25 @@ class _AutoGrabTabState extends State<AutoGrabTab>
 
   int? get _retryMs => parseRetryMs(_interval.text);
 
+  void _onControllerChanged() {
+    if (_lastRestoreVersion == _controller.restoreVersion) return;
+    _lastRestoreVersion = _controller.restoreVersion;
+    if (!mounted) return;
+    setState(() {
+      _strategy = _controller.strategy;
+      _interval.text = '${_controller.retryIntervalMs}';
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onControllerChanged);
+  }
+
   @override
   void dispose() {
+    _controller.removeListener(_onControllerChanged);
     if (_ownsController) _controller.dispose();
     _drafts.dispose();
     _interval.dispose();
@@ -166,6 +186,10 @@ class _AutoGrabTabState extends State<AutoGrabTab>
         _strategy = result.strategy;
         _interval.text = result.interval;
       });
+      _controller.setExecutionConfig(
+        strategy: _isPipeline ? null : result.strategy,
+        retryIntervalMs: parseRetryMs(result.interval),
+      );
     }
   }
 
@@ -443,8 +467,17 @@ class _AutoGrabTabState extends State<AutoGrabTab>
           layout: ExecutionLayout.inline,
           strategy: _effectiveStrategy,
           interval: _interval,
-          onStrategyChanged: (value) => setState(() => _strategy = value),
-          onIntervalChanged: (_) => setState(() {}),
+          onStrategyChanged: (value) {
+            setState(() => _strategy = value);
+            _controller.setExecutionConfig(strategy: value);
+          },
+          onIntervalChanged: (value) {
+            setState(() {});
+            final parsed = parseRetryMs(value);
+            if (parsed != null) {
+              _controller.setExecutionConfig(retryIntervalMs: parsed);
+            }
+          },
         ),
         const SizedBox(height: 10),
         OutlinedButton.icon(

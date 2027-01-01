@@ -1,5 +1,13 @@
+name: Build
+
 on:
   workflow_dispatch:
+  push:
+    tags: ["**"]
+
+permissions:
+  contents: read
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -16,8 +24,9 @@ jobs:
       - run: tar -czvf linux-x64.tar.gz -C build/linux/x64/release/bundle .
       - uses: actions/upload-artifact@v7
         with:
-          name: linux-x64
           path: linux-x64.tar.gz
+          archive: false
+          if-no-files-found: error
 
   windows:
     runs-on: windows-latest
@@ -38,8 +47,9 @@ jobs:
       - run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath windows-x64.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-x64
           path: windows-x64.zip
+          archive: false
+          if-no-files-found: error
 
   android:
     runs-on: ubuntu-latest
@@ -65,9 +75,46 @@ jobs:
         run: |
           flutter build apk --release --target-platform android-arm,android-arm64,android-x64
           flutter build apk --release --target-platform android-arm,android-arm64,android-x64 --split-per-abi
+      - name: Copy the ARM64 APK under the version number
+        id: apk
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v?([0-9][0-9A-Za-z.-]*)(\+.*)?$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          else
+            version=$(awk -F '[+[:space:]]+' '/^version:/ {print $2; exit}' pubspec.yaml | tr -d "'\"")
+          fi
+          if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.-]*$ ]]; then
+            echo "::error::Missing or invalid app version"
+            exit 1
+          fi
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$version.apk"
+          echo "filename=$version.apk" >> "$GITHUB_OUTPUT"
+      # Unarchived uploads accept one file at a time.
       - uses: actions/upload-artifact@v7
         with:
-          path: build/app/outputs/flutter-apk/*
+          path: build/app/outputs/flutter-apk/app-release.apk
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/app/outputs/flutter-apk/app-x86_64-release.apk
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.apk.outputs.filename }}
+          archive: false
+          if-no-files-found: error
 
   macos:
     runs-on: macos-latest
@@ -81,8 +128,9 @@ jobs:
       - run: tar -czvf macos.tar.gz -C build/macos/Build/Products/Release lnu_elytra.app
       - uses: actions/upload-artifact@v7
         with:
-          name: macos
           path: macos.tar.gz
+          archive: false
+          if-no-files-found: error
 
   ios:
     runs-on: macos-latest
@@ -96,9 +144,61 @@ jobs:
       - run: |
           cd build/ios/iphoneos
           mkdir -p Payload
-          cp -r Runner.app Payload/
+          cp -R Runner.app Payload/
           zip -r ../../../ios.ipa Payload
       - uses: actions/upload-artifact@v7
         with:
-          name: ios-ipa
           path: ios.ipa
+          archive: false
+          if-no-files-found: error
+
+  bundle:
+    needs: [linux, windows, android, macos, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*.{apk,ipa,tar.gz,zip}"
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Check all platforms and the versioned ARM64 copy
+        working-directory: dist
+        run: |
+          for file in ios.ipa macos.tar.gz linux-x64.tar.gz windows-x64.zip \
+                      app-release.apk app-{armeabi-v7a,arm64-v8a,x86_64}-release.apk; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing or empty build output $file"
+              exit 1
+            fi
+          done
+          cmp app-arm64-v8a-release.apk [0-9]*.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' && !github.event.deleted
+    needs: bundle
+    runs-on: ubuntu-latest
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
+      - name: Publish files to the matching GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+          fi

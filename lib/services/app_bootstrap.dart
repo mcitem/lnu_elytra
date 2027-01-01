@@ -8,8 +8,10 @@ import 'package:path_provider/path_provider.dart';
 import '../src/rust/api/csvpn.dart';
 import '../src/rust/frb_generated.dart';
 import 'course_library.dart';
+import 'grab_queue_store.dart';
 import 'log_store.dart';
 import 'selection_settings.dart';
+import 'session_check_settings.dart';
 
 Future<Directory>? _supportDirectoryFuture;
 Future<String>? _csvpnBackendFuture;
@@ -64,7 +66,9 @@ abstract final class AppBootstrap {
       }),
     );
     unawaited(selectionSettings.load());
+    unawaited(sessionCheckSettings.load());
     unawaited(courseLibrary.load());
+    unawaited(grabQueueStore.load());
   }
 
   /// Ensures native Android TLS context, `flutter_rust_bridge`, and the Rust

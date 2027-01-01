@@ -16,23 +16,22 @@ class _RecheckSelectionButtonState extends State<RecheckSelectionButton> {
 
   Future<void> _recheck() async {
     if (_checking) return;
-    final client = session.client;
+    final token = session.sessionToken;
     setState(() => _checking = true);
     try {
       await session.reinit();
-      if (identical(client, session.client)) toaster.success('选课已开放');
+      if (identical(token, session.sessionToken)) toaster.success('选课已开放');
     } on FError catch (e) {
-      if (!identical(client, session.client)) return;
+      if (!identical(token, session.sessionToken)) return;
       if (e.kind == FErrorKind.loginFailed) {
-        toaster.error(session.expiredMessage);
-        session.logout();
+        session.markExpired();
       } else if (e.kind == FErrorKind.notyetStarted) {
         toaster.info('选课仍未开放');
       } else {
         toaster.error('检测失败，请稍后重试');
       }
     } catch (_) {
-      if (mounted && identical(client, session.client)) {
+      if (mounted && identical(token, session.sessionToken)) {
         toaster.error('检测失败，请稍后重试');
       }
     } finally {

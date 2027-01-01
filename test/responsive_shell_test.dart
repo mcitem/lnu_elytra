@@ -2,7 +2,12 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:lnu_elytra/models/endpoint.dart';
 import 'package:lnu_elytra/services/course_library.dart';
+import 'package:lnu_elytra/services/grab_queue_store.dart';
+import 'package:lnu_elytra/services/login_memory.dart';
+import 'package:lnu_elytra/services/selection_settings.dart';
+import 'package:lnu_elytra/services/session_check_settings.dart';
 import 'package:lnu_elytra/services/theme_settings.dart';
 import 'package:lnu_elytra/services/web_login.dart';
 import 'package:lnu_elytra/src/rust/third_party/lnu_elytra.dart';
@@ -50,12 +55,89 @@ class _CourseClient extends Fake implements FClient {
   }) async => const SelectCourseResponse(flag: '0', msg: '选课未开放');
 }
 
+class _ExpiringCheckClient extends Fake implements FClient {
+  _ExpiringCheckClient({this.account = '20260001'});
+
+  final String account;
+  bool expired = false;
+  int checkCalls = 0;
+
+  @override
+  Future<String> checkLogin() async {
+    checkCalls++;
+    if (expired) {
+      throw const FError(kind: FErrorKind.loginFailed, error: 'expired');
+    }
+    return account;
+  }
+}
+
+class _ManualReloginClient extends Fake implements FClient {
+  bool expired = false;
+  int selectCalls = 0;
+
+  @override
+  Future<String> login({
+    required String username,
+    required String password,
+  }) async {
+    expired = false;
+    return username;
+  }
+
+  @override
+  Future<String> checkLogin() async {
+    if (expired) {
+      throw const FError(kind: FErrorKind.loginFailed, error: 'expired');
+    }
+    return '20260001';
+  }
+
+  @override
+  Future<void> init() async {
+    if (expired) {
+      throw const FError(kind: FErrorKind.loginFailed, error: 'expired');
+    }
+  }
+
+  @override
+  Future<Course> fetchCourse({required String q}) async {
+    if (expired) {
+      throw const FError(kind: FErrorKind.loginFailed, error: 'expired');
+    }
+    return const Course(
+      xkkzId: 'round',
+      kchId: '123',
+      kcmc: '物理',
+      cxbj: '0',
+      xxkbj: '0',
+      jxb: [Jxb(jxbId: '123-1', doId: 'do-1', jsxx: '陈老师', sksj: '星期五')],
+    );
+  }
+
+  @override
+  Future<SelectCourseResponse> selectCourseJk({
+    required Course course,
+    required String courseDoId,
+  }) async {
+    selectCalls++;
+    if (expired) {
+      throw const FError(kind: FErrorKind.loginFailed, error: 'expired');
+    }
+    return const SelectCourseResponse(flag: '1');
+  }
+}
+
 void main() {
   setUp(() {
     FlutterSecureStorage.setMockInitialValues({});
+    grabQueueStore.clear(persist: false);
     session.attachClient('offline', _OfflineClient());
   });
-  tearDown(session.logout);
+  tearDown(() {
+    session.logout();
+    grabQueueStore.clear(persist: false);
+  });
 
   final timeFields = find.descendant(
     of: find.byType(AlertDialog),
@@ -1144,5 +1226,340 @@ void main() {
     session.markSelectionOpen();
     expect(accountNotifications, 0);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'CSVPN 后台定时检测到过期后弹窗提示，用户重登后完整恢复自动抢课与编排队列',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1100, 740);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final client = _ExpiringCheckClient(account: '20260001');
+      session.attachClient('20260001', client, csvpn: true);
+
+      await tester.pumpWidget(const MyApp());
+      await tester.pumpAndSettle();
+
+      // Configure auto-grab queue: add course with teacher filter, switch strategy/interval & schedule.
+      await enterMode(tester, '自动抢课');
+      await tester.tap(find.text('并行 · 100 ms'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('顺序'));
+      await tester.enterText(find.widgetWithText(TextField, '重试间隔'), '300');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('添加课程'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '课程号或教学班号（如 77101504）'),
+        '77101504',
+      );
+      await tester.tap(find.byTooltip('按教师或上课时间筛选教学班'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '教师（可选）'), '张老师');
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '添加'));
+      await tester.pumpAndSettle();
+
+      final targetTime = DateTime.now().add(const Duration(hours: 2));
+      session.setScheduledOpenAt(targetTime);
+      await tester.pumpAndSettle();
+
+      // Configure pipeline queue: fallback template + tasks across 2 stages.
+      await tester.tap(find.byTooltip('切换抢课方式'));
+      await tester.pumpAndSettle();
+      await enterMode(tester, '编排模式');
+      await tester.tap(find.text('添加课程').first);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '课程号或教学班号（如 77101504）'),
+        '88001',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('添加课程').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '课程号或教学班号（如 77101504）'),
+        '88002',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('无论结果，接着抢'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('前面没抢到，再抢'));
+      await tester.pumpAndSettle();
+
+      // Background expiry check runs after 3 minutes and detects expired CSVPN session.
+      final checksBefore = client.checkCalls;
+      client.expired = true;
+      await tester.pump(const Duration(minutes: 3));
+      await tester.pumpAndSettle();
+
+      expect(client.checkCalls, checksBefore + 1);
+      expect(session.sessionExpired, isTrue);
+      expect(find.text('登录已过期'), findsOneWidget);
+      expect(find.text('CSVPN 或教务登录已失效，请重新登录'), findsOneWidget);
+      expect(find.textContaining('已保存当前的抢课队列与编排'), findsOneWidget);
+
+      // Dismissing with "稍后" keeps workspace visible and shows persistent expiry banner.
+      await tester.tap(find.text('稍后'));
+      await tester.pumpAndSettle();
+      expect(find.text('登录已过期'), findsNothing);
+      expect(find.textContaining('CSVPN 或教务登录已失效'), findsOneWidget);
+      expect(find.text('88001'), findsOneWidget);
+      expect(find.byTooltip('会话已过期 · 请重新登录'), findsOneWidget);
+
+      // Clicking "重新登录" in banner returns to LoginPage.
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择学校'), findsOneWidget);
+      expect(session.isLoggedIn, isFalse);
+
+      // After re-login, both auto-grab queue and pipeline编排 are restored intact.
+      session.attachClient(
+        '20260001',
+        _ExpiringCheckClient(account: '20260001'),
+        csvpn: true,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('选择抢课方式'), findsOneWidget);
+
+      await enterMode(tester, '自动抢课');
+      expect(find.text('77101504'), findsOneWidget);
+      expect(find.text('筛教师：张老师'), findsOneWidget);
+      expect(find.text('顺序 · 300 ms'), findsOneWidget);
+      expect(session.scheduledOpenAt, targetTime);
+
+      await tester.tap(find.byTooltip('切换抢课方式'));
+      await tester.pumpAndSettle();
+      await enterMode(tester, '编排模式');
+      expect(find.text('88001'), findsOneWidget);
+      expect(find.text('88002'), findsOneWidget);
+      expect(find.text('前面没抢到，再抢'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('窄屏过期弹窗与顶部横幅无溢出，点击弹窗重新登录直接回到登录页', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 620);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final client = _ExpiringCheckClient(account: '20260001');
+    session.attachClient('20260001', client);
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    // Background expiry check expires non-password session on mobile.
+    client.expired = true;
+    await tester.pump(const Duration(minutes: 3));
+    await tester.pumpAndSettle();
+
+    expect(find.text('登录已过期'), findsOneWidget);
+    expect(find.text('登录已失效，请重新登录'), findsOneWidget);
+
+    // Dismissing shows compact top banner cleanly without overflow on 320px width.
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('队列与编排已保存'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Triggering promptReLogin re-opens dialog; tapping "重新登录" logs out to LoginPage.
+    session.promptReLogin();
+    await tester.pumpAndSettle();
+    expect(find.text('登录已过期'), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('重新登录'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('选择学校'), findsOneWidget);
+    expect(session.isLoggedIn, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('设置页可切换并持久化后台会话检测间隔，实时生效并在日志中体现', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('elytra-session-check-');
+    final previousDir = sessionCheckSettings.directory;
+    sessionCheckSettings.directory = () async => dir;
+    addTearDown(() async {
+      await sessionCheckSettings.save(kDefaultSessionCheckMinutes);
+      sessionCheckSettings.directory = previousDir;
+      logStore.clear();
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    logStore.clear();
+
+    Future<void> waitForSave() async {
+      for (var i = 0; i < 50 && sessionCheckSettings.saving; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(sessionCheckSettings.saving, isFalse);
+      await tester.pumpAndSettle();
+    }
+
+    final client = _ExpiringCheckClient(account: '20260001');
+    session.attachClient('20260001', client);
+
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 720);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('会话自动检测'), findsOneWidget);
+    for (final minutes in kSessionCheckIntervalMinutes) {
+      expect(find.text('$minutes 分钟'), findsOneWidget);
+    }
+
+    await tester.tap(find.text('1 分钟'));
+    await waitForSave();
+    expect(sessionCheckSettings.minutes, 1);
+    expect(session.monitorInterval, const Duration(minutes: 1));
+
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+
+    // Wait 1 minute and verify check executes and appears in the log panel.
+    await tester.pump(const Duration(minutes: 1));
+    await tester.pumpAndSettle();
+    expect(client.checkCalls, 1);
+
+    await tester.tap(find.byTooltip('展开日志'));
+    await tester.pumpAndSettle();
+    expect(
+      logStore.visible.any(
+        (e) =>
+            e.target == 'session' &&
+            e.message.contains('后台会话检测间隔已更新：每 1 分钟一次'),
+      ),
+      isTrue,
+    );
+    expect(
+      logStore.visible.any(
+        (e) =>
+            e.target == 'session' &&
+            e.message.contains('后台会话检测：登录有效（账号 20260001）'),
+      ),
+      isTrue,
+    );
+
+    // Narrow mobile settings page renders all 4 interval chips without overflow.
+    tester.view.physicalSize = const Size(320, 560);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('10 分钟'));
+    await tester.pumpAndSettle();
+    expect(find.text('10 分钟').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('手动抢课在后台自动重登或提交触发自动重登后清空旧结果，避免跨会话提交', (
+    tester,
+  ) async {
+    final initial = _ManualReloginClient();
+    final created = <_ManualReloginClient>[];
+    final api = AppSession(
+      SelectionSettings(),
+      createClient: ({required backend}) async {
+        final next = _ManualReloginClient();
+        created.add(next);
+        return next;
+      },
+      keepAliveInterval: Duration.zero,
+      expiryCheckInterval: Duration.zero,
+    );
+    addTearDown(api.dispose);
+    const creds = (
+      backendUrl: 'http://jw.lingnan.edu.cn',
+      username: '20260001',
+      password: 'secret',
+    );
+    api.attachClient(creds.username, initial, passwordCredentials: creds);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: ManualGrabTab(appSession: api)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Search course in initial session.
+    await tester.enterText(find.widgetWithText(TextField, '课程号或教学班号'), '123');
+    await tester.tap(find.text('搜索'));
+    await tester.pumpAndSettle();
+    expect(find.text('陈老师'), findsOneWidget);
+
+    // 2. Background auto-relogin replaces session -> stale list clears immediately while keeping input.
+    initial.expired = true;
+    await api.checkBackgroundSession();
+    await tester.pumpAndSettle();
+    expect(created, hasLength(1));
+    expect(find.text('陈老师'), findsNothing);
+    expect(find.textContaining('旧搜索结果已清空，请重新搜索'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.widgetWithText(TextField, '课程号或教学班号')).controller!.text,
+      '123',
+    );
+
+    // 3. Re-search on new session, then expire right before tapping "抢课".
+    await tester.tap(find.text('搜索'));
+    await tester.pumpAndSettle();
+    expect(find.text('陈老师'), findsOneWidget);
+
+    created.last.expired = true;
+    await tester.tap(find.widgetWithText(FilledButton, '抢课'));
+    await tester.pumpAndSettle();
+
+    // Auto-relogin succeeded with a 2nd fresh client, did NOT submit stale doId, and cleared results.
+    expect(created, hasLength(2));
+    expect(created.last.selectCalls, 0);
+    expect(find.text('陈老师'), findsNothing);
+    expect(find.textContaining('旧搜索结果已清空，请重新搜索'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('CSVPN 过期后自动清理已保存旧 Cookie，重登时不再试探过期会话', (
+    tester,
+  ) async {
+    const memory = LoginMemory(csvpnEndpoint);
+    await memory.setRememberBrowser(true);
+    await memory.saveWebCookie('wengine_vpn_ticketcsvpn_lingnan_edu_cn=stale');
+    expect(await memory.readWebCookie(), isNotNull);
+
+    final client = _ExpiringCheckClient(account: '20260001')..expired = true;
+    session.attachClient(
+      '20260001',
+      client,
+      csvpn: true,
+      webCookieEndpoint: csvpnEndpoint,
+    );
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    await tester.pump(const Duration(minutes: 3));
+    await tester.pumpAndSettle();
+
+    expect(session.sessionExpired, isTrue);
+    expect(await memory.readWebCookie(), isNull);
+    expect(await memory.rememberBrowser(), isTrue);
   });
 }

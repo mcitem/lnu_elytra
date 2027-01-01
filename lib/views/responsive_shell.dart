@@ -1,9 +1,15 @@
+import 'dart:async';
+
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_theme.dart';
 import '../components/log_panel.dart';
+import '../services/background_keep_alive.dart';
 import '../services/log_store.dart';
+import '../services/power_events.dart';
 import '../services/session.dart';
+import '../services/session_check_settings.dart';
 import '../services/toaster.dart';
 import '../services/web_login.dart';
 import '../src/rust/third_party/lnu_elytra/flutter.dart';
@@ -25,11 +31,14 @@ class ResponsiveShell extends StatefulWidget {
   State<ResponsiveShell> createState() => _ResponsiveShellState();
 }
 
-class _ResponsiveShellState extends State<ResponsiveShell> {
+class _ResponsiveShellState extends State<ResponsiveShell>
+    with WidgetsBindingObserver {
   // Moving between desktop and mobile must not discard the form or stop a run.
   final _loginKey = GlobalKey();
   final _workspaceKey = GlobalKey();
   MaterialPageRoute<void>? _workspaceLogRoute;
+  DialogRoute<bool>? _expiryDialogRoute;
+  int _handledExpiryNoticeId = 0;
   bool _checkingLogin = false;
   bool _desktopLogOpen = false;
   int _seenErrorSerial = logStore.errorSerial;
@@ -37,18 +46,126 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    powerEvents.addListener(_onSystemWake);
+    session.retainMonitor();
     session.addListener(_onSessionChange);
+    sessionCheckSettings.addListener(_syncKeepAliveSession);
+    session.expiryNoticeListenable.addListener(_onExpiryNotice);
+    _syncKeepAliveSession();
+    if (session.expiryNoticeListenable.value != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _onExpiryNotice();
+      });
+    }
+  }
+
+  void _onSystemWake() {
+    unawaited(session.checkBackgroundSessionOnSystemWake());
+  }
+
+  void _syncKeepAliveSession() {
+    backgroundKeepAlive.updateSession(
+      loggedIn: session.isLoggedIn,
+      expired: session.sessionExpired,
+      autoRelogin: session.canAutoRelogin,
+      checkMinutes: sessionCheckSettings.minutes,
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(session.checkBackgroundSessionIfStale());
+    }
   }
 
   void _onSessionChange() {
+    if (!mounted) return;
+    _syncKeepAliveSession();
     if (!session.isLoggedIn) {
       final route = _workspaceLogRoute;
       if (route != null && route.isActive) route.navigator?.removeRoute(route);
+      final dialog = _expiryDialogRoute;
+      if (dialog != null && dialog.isActive) {
+        dialog.navigator?.removeRoute(dialog);
+      }
+      _expiryDialogRoute = null;
+    }
+  }
+
+  void _onExpiryNotice() {
+    final notice = session.expiryNoticeListenable.value;
+    if (notice == null || !session.isLoggedIn) return;
+    if (notice.id == _handledExpiryNoticeId) return;
+    _handledExpiryNoticeId = notice.id;
+    if (_expiryDialogRoute != null || !mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !session.isLoggedIn || _expiryDialogRoute != null) {
+          return;
+        }
+        final latest = session.expiryNoticeListenable.value;
+        if (latest != null) unawaited(_showExpiryDialog(latest));
+      });
+      return;
+    }
+    unawaited(_showExpiryDialog(notice));
+  }
+
+  Future<void> _showExpiryDialog(SessionExpiryNotice notice) async {
+    if (!mounted || !session.isLoggedIn || _expiryDialogRoute != null) return;
+    final route = DialogRoute<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: Text(notice.autoReloginFailed ? '自动重登失败' : '登录已过期'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(notice.message),
+              const SizedBox(height: 8),
+              Text(
+                '已保存当前的抢课队列与编排，重新登录后会自动恢复。',
+                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('稍后'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('重新登录'),
+          ),
+        ],
+      ),
+    );
+    _expiryDialogRoute = route;
+    final relogin = await Navigator.of(context).push(route);
+    if (identical(_expiryDialogRoute, route)) _expiryDialogRoute = null;
+    if (relogin == true && session.isLoggedIn) {
+      session.logout();
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    powerEvents.removeListener(_onSystemWake);
+    sessionCheckSettings.removeListener(_syncKeepAliveSession);
+    backgroundKeepAlive.stop();
+    session.releaseMonitor();
+    session.expiryNoticeListenable.removeListener(_onExpiryNotice);
     session.removeListener(_onSessionChange);
     super.dispose();
   }
@@ -69,48 +186,47 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
   }
 
   Future<void> _checkLogin() async {
-    final checkedClient = session.client;
-    if (checkedClient == null || _checkingLogin) return;
+    final checkedToken = session.sessionToken;
+    if (checkedToken == null || _checkingLogin) return;
 
     setState(() => _checkingLogin = true);
     try {
       final info = await session.verifyLogin();
-      if (!_isCurrentSession(checkedClient)) return;
+      if (!_isCurrentSession(checkedToken)) return;
 
       try {
         await session.reinit();
-        if (!mounted || !_isCurrentSession(checkedClient)) return;
+        if (!mounted || !_isCurrentSession(checkedToken)) return;
         toaster.success(session.isCsvpn ? 'CSVPN 会话正常：$info' : '会话正常：$info');
       } on FError catch (e) {
-        _handleRefreshError(e, checkedClient, loginVerified: true);
+        _handleRefreshError(e, checkedToken, loginVerified: true);
       } catch (_) {
-        if (!mounted || !_isCurrentSession(checkedClient)) return;
+        if (!mounted || !_isCurrentSession(checkedToken)) return;
         toaster.error('登录有效，但初始化失败，请稍后重试');
       }
     } on FError catch (e) {
-      _handleRefreshError(e, checkedClient, loginVerified: false);
+      _handleRefreshError(e, checkedToken, loginVerified: false);
     } catch (_) {
-      if (!mounted || !_isCurrentSession(checkedClient)) return;
+      if (!mounted || !_isCurrentSession(checkedToken)) return;
       toaster.error('无法检查登录状态，请检查网络');
     } finally {
       if (mounted) setState(() => _checkingLogin = false);
     }
   }
 
-  bool _isCurrentSession(Object checkedClient) {
-    return session.isLoggedIn && identical(session.client, checkedClient);
+  bool _isCurrentSession(Object checkedToken) {
+    return session.isLoggedIn && identical(session.sessionToken, checkedToken);
   }
 
   void _handleRefreshError(
     FError error,
-    Object checkedClient, {
+    Object checkedToken, {
     required bool loginVerified,
   }) {
-    if (!mounted || !_isCurrentSession(checkedClient)) return;
+    if (!mounted || !_isCurrentSession(checkedToken)) return;
 
     if (error.kind == FErrorKind.loginFailed) {
-      toaster.error(session.expiredMessage);
-      session.logout();
+      session.markExpired();
       return;
     }
 
@@ -125,6 +241,52 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
     toaster.error(message);
   }
 
+  Widget _buildExpiredBanner() {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Material(
+      color: scheme.errorContainer,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(color: scheme.error.withValues(alpha: 0.3)),
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              Icons.error_outline,
+              size: 18,
+              color: scheme.onErrorContainer,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '${session.sessionExpiredNotice}（队列与编排已保存）',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onErrorContainer,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                foregroundColor: scheme.onErrorContainer,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+              ),
+              onPressed: session.logout,
+              child: const Text('重新登录'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -134,6 +296,7 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
           builder: (context, constraints) {
             final isWide = constraints.maxWidth >= kResponsiveBreakpoint;
             final loggedIn = session.isLoggedIn;
+            final expired = loggedIn && session.sessionExpired;
             final page = loggedIn
                 ? GrabWorkspace(key: _workspaceKey, isMobile: !isWide)
                 : LoginPage(
@@ -149,6 +312,7 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
                           ? Column(
                               children: [
                                 _buildDesktopAppBar(),
+                                if (expired) _buildExpiredBanner(),
                                 Expanded(child: page),
                               ],
                             )
@@ -162,7 +326,14 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
             }
             return Scaffold(
               appBar: loggedIn ? _buildMobileAppBar() : null,
-              body: page,
+              body: expired
+                  ? Column(
+                      children: [
+                        _buildExpiredBanner(),
+                        Expanded(child: page),
+                      ],
+                    )
+                  : page,
             );
           },
         );

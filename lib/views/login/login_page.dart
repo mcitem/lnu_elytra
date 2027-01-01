@@ -289,6 +289,7 @@ class _LoginPageState extends State<LoginPage> {
               restored.account,
               restored.client,
               csvpn: endpoint.isCsvpn,
+              webCookieEndpoint: endpoint,
             );
             return;
           }
@@ -339,6 +340,7 @@ class _LoginPageState extends State<LoginPage> {
         verified.account,
         verified.client,
         csvpn: endpoint.isCsvpn,
+        webCookieEndpoint: endpoint,
       );
     } on TimeoutException {
       if (mounted) {
@@ -424,7 +426,18 @@ class _LoginPageState extends State<LoginPage> {
           }
           if (!mounted) return;
         }
-        session.attachClient(username, client, csvpn: useCsvpnCookie);
+        session.attachClient(
+          username,
+          client,
+          csvpn: useCsvpnCookie,
+          passwordCredentials: isPassword
+              ? (
+                  backendUrl: _activeEndpoint.url,
+                  username: username,
+                  password: _passCtrl.text,
+                )
+              : null,
+        );
 
         if (mounted) {
           setState(() => _error = null);

@@ -29,7 +29,7 @@ class _Session extends AppSession {
   final submissions = <String>[];
   FutureOr<Course> Function(String) fetch = (_) => _course;
   FutureOr<SelectCourseResponse> Function() submit = () => _success;
-  int logouts = 0;
+  int expirations = 0;
 
   @override
   Future<Course> fetchCourses(String q) async {
@@ -41,13 +41,18 @@ class _Session extends AppSession {
   Future<SelectCourseResponse> selectCourse({
     required Course course,
     required String courseDoId,
+    bool retryAfterRelogin = true,
   }) async {
     submissions.add(courseDoId);
     return submit();
   }
 
   @override
-  void logout() => logouts++;
+  void markExpired({
+    String? message,
+    bool autoReloginFailed = false,
+    bool forcePrompt = false,
+  }) => expirations++;
 }
 
 void main() {
@@ -362,7 +367,7 @@ void main() {
     expect(controller.running, isFalse);
   });
 
-  testWidgets('并行查询发现登录过期，等待已发请求结束后只退出一次', (tester) async {
+  testWidgets('并行查询发现登录过期，等待已发请求结束后只触发一次过期提示', (tester) async {
     final pending = Completer<Course>();
     api.fetch = (q) {
       if (q == 'B') {
@@ -375,11 +380,11 @@ void main() {
     final done = run(strategy: GrabStrategy.parallel);
     await tester.pump();
     expect(api.queries, ['A', 'B']);
-    expect(api.logouts, 0);
+    expect(api.expirations, 0);
     pending.complete(_course);
     await done;
     expect(api.submissions, isEmpty);
-    expect(api.logouts, 1);
+    expect(api.expirations, 1);
   });
 
   testWidgets('网络退避后恢复普通轮询，取消立即结束等待', (tester) async {
@@ -447,7 +452,7 @@ void main() {
       const FError(kind: FErrorKind.loginFailed, error: '过期'),
     );
     await done;
-    expect(api.logouts, 0);
+    expect(api.expirations, 0);
     expect(api.submissions, isEmpty);
     expect(controller.running, isFalse);
   });

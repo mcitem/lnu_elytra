@@ -80,7 +80,7 @@ Future<void> showScheduleTimeDialog(
   DateTime Function()? clock,
 }) async {
   final targetSession = appSession ?? session;
-  final client = targetSession.client;
+  final token = targetSession.sessionToken;
   final current = pipeline
       ? targetSession.pipelineScheduledOpenAt
       : targetSession.scheduledOpenAt;
@@ -90,7 +90,7 @@ Future<void> showScheduleTimeDialog(
       current: current,
       clock: clock ?? DateTime.now,
       onPick: (picked) {
-        if (identical(targetSession.client, client)) {
+        if (identical(targetSession.sessionToken, token)) {
           targetSession.setScheduledOpenAt(picked, pipeline: pipeline);
         }
         Navigator.pop(context);

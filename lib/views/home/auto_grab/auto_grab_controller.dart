@@ -5,61 +5,13 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 
 import '../../../models/grab_outcome.dart';
+import '../../../models/grab_queue_config.dart';
 import '../../../services/log_store.dart';
 import '../../../services/session.dart';
 import '../../../src/rust/third_party/lnu_elytra.dart';
 import '../../../src/rust/third_party/lnu_elytra/flutter.dart';
 
-/// Processing strategy for the keyword list.
-///
-/// - [parallel]: runs all tasks concurrently.
-/// - [sequential]: runs all tasks one by one.
-/// - [pipeline]: runs [GrabStage]s sequentially, with tasks inside each stage
-///   executing concurrently according to stage rules and branch triggers.
-enum GrabStrategy { parallel, sequential, pipeline }
-
-/// When a stage (after the first) should run based on whether the previous
-/// stage met its goal ([StageCompletionRule]).
-enum StageTrigger {
-  /// Always run once the preceding stage finishes.
-  always,
-
-  /// Fallback branch: run only if the preceding stage did not meet its goal.
-  onPreviousFailed,
-
-  /// Dependency branch: run only if the preceding stage met its goal.
-  onPreviousSucceeded,
-}
-
-/// Completion rule for a stage containing multiple tasks.
-enum StageCompletionRule {
-  /// Wait for every task in the stage to settle.
-  all,
-
-  /// Race mode: cancel remaining tasks in the stage as soon as any task succeeds.
-  anySuccess,
-}
-
-/// A reusable set of rules for each stage and the links between them.
-enum PipelineTemplate {
-  byResult(),
-  fallback(
-    trigger: StageTrigger.onPreviousFailed,
-    completionRule: StageCompletionRule.anySuccess,
-  ),
-  dependent(
-    trigger: StageTrigger.onPreviousSucceeded,
-    completionRule: StageCompletionRule.all,
-  );
-
-  const PipelineTemplate({
-    this.trigger = StageTrigger.always,
-    this.completionRule = StageCompletionRule.all,
-  });
-
-  final StageTrigger trigger;
-  final StageCompletionRule completionRule;
-}
+export '../../../models/grab_queue_config.dart';
 
 /// Runtime status of a single keyword.
 enum KeywordStatus {
@@ -74,48 +26,7 @@ enum KeywordStatus {
 
 enum TaskValidationState { unknown, checking, valid, notFound, notOpen }
 
-@immutable
-class TaskCourseInfo {
-  const TaskCourseInfo({
-    this.courseName,
-    this.courseId,
-    this.jxbId,
-    this.teacher,
-    this.schedule,
-    this.matchedClassCount,
-  });
-  final String? courseName;
-  final String? courseId;
-  final String? jxbId;
-  final String? teacher;
-  final String? schedule;
-  final int? matchedClassCount;
-
-  @override
-  bool operator ==(Object other) =>
-      other is TaskCourseInfo &&
-      courseName == other.courseName &&
-      courseId == other.courseId &&
-      jxbId == other.jxbId &&
-      teacher == other.teacher &&
-      schedule == other.schedule &&
-      matchedClassCount == other.matchedClassCount;
-
-  @override
-  int get hashCode => Object.hash(
-    courseName,
-    courseId,
-    jxbId,
-    teacher,
-    schedule,
-    matchedClassCount,
-  );
-}
-
 enum _RetryReason { polling, rateLimited, networkError }
-
-const minRetryIntervalMs = 100;
-const maxRetryIntervalMs = 30000;
 
 typedef RunProgress = ({int finished, int succeeded, int total});
 
@@ -266,9 +177,9 @@ class _StageScope {
 /// Owns waits for a single batch. Bridge calls cannot be aborted, so we
 /// interrupt timers immediately and let in-flight requests finish.
 class _Run {
-  _Run(this.client, this.tasks, this.intervalMs);
+  _Run(this.sessionToken, this.tasks, this.intervalMs);
 
-  final Object? client;
+  final Object? sessionToken;
   final List<KeywordTask> tasks;
   final int intervalMs;
   final elapsed = Stopwatch()..start();
@@ -334,17 +245,150 @@ class _Run {
 /// Only task/stage structure edits and changes to the run lifecycle notify the
 /// page. Individual attempts update [KeywordTask] and completions update [progress].
 class AutoGrabController extends ChangeNotifier {
-  AutoGrabController(this._session) {
+  AutoGrabController(this._session, {VoidCallback? onConfigChanged})
+    : _onConfigChanged = onConfigChanged {
     _stages.add(GrabStage._(id: _nextStageId++));
   }
 
   final AppSession _session;
+  final VoidCallback? _onConfigChanged;
   int _nextStageId = 1;
   final _stages = <GrabStage>[];
   late final List<GrabStage> stages = UnmodifiableListView(_stages);
   GrabStage? _targetStage;
   PipelineTemplate? _pipelineTemplate = PipelineTemplate.byResult;
   PipelineTemplate? get pipelineTemplate => _pipelineTemplate;
+
+  GrabStrategy _strategy = GrabStrategy.parallel;
+  GrabStrategy get strategy => _strategy;
+
+  int _retryIntervalMs = minRetryIntervalMs;
+  int get retryIntervalMs => _retryIntervalMs;
+
+  int _restoreVersion = 0;
+  int get restoreVersion => _restoreVersion;
+
+  void setExecutionConfig({GrabStrategy? strategy, int? retryIntervalMs}) {
+    var changed = false;
+    if (strategy != null &&
+        strategy != GrabStrategy.pipeline &&
+        _strategy != strategy) {
+      _strategy = strategy;
+      changed = true;
+    }
+    if (retryIntervalMs != null &&
+        retryIntervalMs >= minRetryIntervalMs &&
+        retryIntervalMs <= maxRetryIntervalMs &&
+        _retryIntervalMs != retryIntervalMs) {
+      _retryIntervalMs = retryIntervalMs;
+      changed = true;
+    }
+    if (changed) {
+      _notifyConfigChanged();
+      notifyListeners();
+    }
+  }
+
+  void _notifyConfigChanged() => _onConfigChanged?.call();
+
+  /// Exports a serializable snapshot of user-configured tasks, stages, and
+  /// execution settings (excluding transient runtime status).
+  SavedQueueState exportSnapshot({DateTime? scheduledOpenAt}) {
+    return SavedQueueState(
+      stages: [
+        for (final stage in _stages)
+          SavedStageEntry(
+            trigger: stage._trigger,
+            completionRule: stage._completionRule,
+            maxAttempts: stage._maxAttempts,
+            tasks: [
+              for (final task in stage._tasks)
+                SavedTaskEntry(
+                  keyword: task.keyword,
+                  teacherFilter: task.teacherFilter,
+                  timeFilter: task.timeFilter,
+                  targetsClass: task._targetsClass,
+                  courseInfo: task._courseInfo,
+                ),
+            ],
+          ),
+      ],
+      pipelineTemplate: _pipelineTemplate,
+      strategy: _strategy,
+      retryIntervalMs: _retryIntervalMs,
+      scheduledOpenAt: scheduledOpenAt,
+    );
+  }
+
+  /// Replaces the current configuration from a persisted [SavedQueueState].
+  void restoreSnapshot(SavedQueueState snapshot, {required bool staged}) {
+    if (locked) return;
+    for (final stage in _stages) {
+      for (final task in stage._tasks) {
+        task.dispose();
+      }
+      stage.dispose();
+    }
+    _stages.clear();
+    _targetStage = null;
+    _tasksCache = null;
+
+    final seen = <String>{};
+    final sourceStages = staged ? snapshot.stages : [snapshot.stages.first];
+    for (final (index, savedStage) in sourceStages.indexed) {
+      final stage = GrabStage._(id: _nextStageId++)
+        .._trigger = index == 0 ? StageTrigger.always : savedStage.trigger
+        .._completionRule = savedStage.completionRule
+        .._maxAttempts = savedStage.maxAttempts;
+      for (final savedTask in savedStage.tasks) {
+        final key =
+            '${savedTask.keyword}\u0000${savedTask.teacherFilter ?? ''}\u0000${savedTask.timeFilter ?? ''}';
+        if (!seen.add(key)) continue;
+        final task = KeywordTask._(
+          savedTask.keyword,
+          savedTask.teacherFilter,
+          savedTask.timeFilter,
+        );
+        task._targetsClass =
+            savedTask.targetsClass ||
+            savedTask.courseInfo?.jxbId == savedTask.keyword;
+        if (savedTask.courseInfo != null) {
+          task._setValidation(
+            TaskValidationState.valid,
+            '',
+            savedTask.courseInfo,
+          );
+        }
+        stage._tasks.add(task);
+      }
+      _stages.add(stage);
+    }
+
+    if (_stages.isEmpty) {
+      _stages.add(GrabStage._(id: _nextStageId++));
+    }
+    if (staged && _stages.length == 1) {
+      final extra = GrabStage._(id: _nextStageId++);
+      if (snapshot.pipelineTemplate != null) {
+        extra._applyTemplate(snapshot.pipelineTemplate!, first: false);
+      }
+      _stages.add(extra);
+    }
+    if (staged && _stages.first._tasks.isEmpty) {
+      _targetStage = _stages.first;
+    }
+
+    _pipelineTemplate = snapshot.pipelineTemplate;
+    _strategy = snapshot.strategy == GrabStrategy.sequential
+        ? GrabStrategy.sequential
+        : GrabStrategy.parallel;
+    _retryIntervalMs = snapshot.retryIntervalMs.clamp(
+      minRetryIntervalMs,
+      maxRetryIntervalMs,
+    );
+    _restoreVersion++;
+    notifyListeners();
+  }
 
   /// Active stage receiving newly added tasks (defaults to the last stage).
   GrabStage get targetStage =>
@@ -458,6 +502,7 @@ class AutoGrabController extends ChangeNotifier {
     }
     target._tasks.add(task);
     _tasksCache = null;
+    _notifyConfigChanged();
     notifyListeners();
     return true;
   }
@@ -485,9 +530,18 @@ class AutoGrabController extends ChangeNotifier {
 
   void hydrateFromCourse(Course course) {
     final ids = {course.kchId, ...course.jxb.map((j) => j.jxbId)};
+    var updated = false;
     for (final task in tasks) {
-      if (ids.contains(task.keyword)) task._applyCourse(course);
+      if (ids.contains(task.keyword)) {
+        final before = task._courseInfo;
+        final beforeTarget = task._targetsClass;
+        task._applyCourse(course);
+        if (task._courseInfo != before || task._targetsClass != beforeTarget) {
+          updated = true;
+        }
+      }
     }
+    if (updated) _notifyConfigChanged();
   }
 
   Future<void> validateTask(KeywordTask task) async {
@@ -496,7 +550,7 @@ class AutoGrabController extends ChangeNotifier {
         task.validationState == TaskValidationState.checking) {
       return;
     }
-    final client = _session.client;
+    final token = _session.sessionToken;
     task._setValidation(TaskValidationState.checking);
     bool pending() =>
         tasks.contains(task) &&
@@ -504,18 +558,24 @@ class AutoGrabController extends ChangeNotifier {
     try {
       final course = await _session.fetchCourses(task.keyword);
       if (!pending()) return;
-      if (!identical(client, _session.client)) {
+      if (!identical(token, _session.sessionToken)) {
         return task._setValidation(TaskValidationState.unknown);
       }
+      final before = task._courseInfo;
+      final beforeTarget = task._targetsClass;
       task._applyCourse(course);
+      if (task._courseInfo != before || task._targetsClass != beforeTarget) {
+        _notifyConfigChanged();
+      }
       _session.markSelectionOpen();
     } on FError catch (e) {
-      if (!identical(client, _session.client)) {
+      if (!identical(token, _session.sessionToken)) {
         if (pending()) task._setValidation(TaskValidationState.unknown);
         return;
       }
       if (e.kind == FErrorKind.loginFailed) {
-        _session.logout();
+        if (pending()) task._setValidation(TaskValidationState.unknown);
+        _session.markExpired();
         return;
       }
       if (!pending()) return;
@@ -534,13 +594,13 @@ class AutoGrabController extends ChangeNotifier {
   }
 
   Future<void> validateAllTasks() async {
-    final client = _session.client;
+    final token = _session.sessionToken;
     for (final task in tasks) {
-      if (locked || !identical(_session.client, client)) break;
+      if (locked || !identical(_session.sessionToken, token)) break;
       if (task.validationState == TaskValidationState.unknown ||
           task.validationState == TaskValidationState.notOpen) {
         await validateTask(task);
-        if (_session.selectionNotOpen) break;
+        if (_session.selectionNotOpen || _session.sessionExpired) break;
       }
     }
   }
@@ -563,6 +623,7 @@ class AutoGrabController extends ChangeNotifier {
     for (final (index, stage) in _stages.indexed) {
       stage._applyTemplate(template, first: index == 0);
     }
+    _notifyConfigChanged();
     notifyListeners();
   }
 
@@ -572,6 +633,7 @@ class AutoGrabController extends ChangeNotifier {
       if (stage._tasks.remove(task)) {
         task.dispose();
         _tasksCache = null;
+        _notifyConfigChanged();
         notifyListeners();
         return;
       }
@@ -597,6 +659,7 @@ class AutoGrabController extends ChangeNotifier {
     }
     _stages.add(stage);
     _targetStage = stage;
+    _notifyConfigChanged();
     notifyListeners();
     return stage;
   }
@@ -611,6 +674,7 @@ class AutoGrabController extends ChangeNotifier {
     stage.dispose();
     _stages.first._trigger = StageTrigger.always;
     _tasksCache = null;
+    _notifyConfigChanged();
     notifyListeners();
   }
 
@@ -644,6 +708,7 @@ class AutoGrabController extends ChangeNotifier {
     }
     if (changed) {
       _pipelineTemplate = null;
+      _notifyConfigChanged();
       notifyListeners();
     }
   }
@@ -661,6 +726,7 @@ class AutoGrabController extends ChangeNotifier {
     final moved = stage._tasks.removeAt(oldIndex);
     stage._tasks.insert(newIndex, moved);
     _tasksCache = null;
+    _notifyConfigChanged();
     notifyListeners();
   }
 
@@ -687,6 +753,7 @@ class AutoGrabController extends ChangeNotifier {
     final length = targetStage.tasks.length;
     targetStage._tasks.insert((insertIndex ?? length).clamp(0, length), task);
     _tasksCache = null;
+    _notifyConfigChanged();
     notifyListeners();
   }
 
@@ -705,6 +772,7 @@ class AutoGrabController extends ChangeNotifier {
     previousFirst._trigger = _pipelineTemplate?.trigger ?? StageTrigger.always;
     _stages.first._trigger = StageTrigger.always;
     _tasksCache = null;
+    _notifyConfigChanged();
     notifyListeners();
   }
 
@@ -725,6 +793,7 @@ class AutoGrabController extends ChangeNotifier {
     first._applyTemplate(PipelineTemplate.byResult, first: true);
     _targetStage = null;
     _tasksCache = null;
+    _notifyConfigChanged();
     notifyListeners();
   }
 
@@ -734,6 +803,10 @@ class AutoGrabController extends ChangeNotifier {
     required int retryIntervalMs,
   }) {
     if (running || tasks.isEmpty) return;
+    if (_session.sessionExpired) {
+      _session.promptReLogin();
+      return;
+    }
     RangeError.checkValueInInterval(
       retryIntervalMs,
       minRetryIntervalMs,
@@ -741,9 +814,9 @@ class AutoGrabController extends ChangeNotifier {
       'retryIntervalMs',
     );
     cancelSchedule();
-    final client = _session.client;
+    final token = _session.sessionToken;
     void launch() {
-      if (identical(_session.client, client)) {
+      if (identical(_session.sessionToken, token) && !_session.sessionExpired) {
         unawaited(start(strategy: strategy, retryIntervalMs: retryIntervalMs));
       }
     }
@@ -775,6 +848,10 @@ class AutoGrabController extends ChangeNotifier {
   }) async {
     final allTasks = tasks;
     if (locked || allTasks.isEmpty) return;
+    if (_session.sessionExpired) {
+      _session.promptReLogin();
+      return;
+    }
     if (only != null && (!allTasks.contains(only) || !only.canRetry)) return;
     RangeError.checkValueInInterval(
       retryIntervalMs,
@@ -783,7 +860,7 @@ class AutoGrabController extends ChangeNotifier {
       'retryIntervalMs',
     );
     final targets = only == null ? allTasks : [only];
-    final run = _run = _Run(_session.client, targets, retryIntervalMs);
+    final run = _run = _Run(_session.sessionToken, targets, retryIntervalMs);
     _totalRequests.value = 0;
     _progress.value = (finished: 0, succeeded: 0, total: targets.length);
     for (final task in targets) {
@@ -820,8 +897,9 @@ class AutoGrabController extends ChangeNotifier {
         }
         notifyListeners();
       }
-      if (run.loginExpired && identical(_session.client, run.client)) {
-        _session.logout();
+      if (run.loginExpired &&
+          identical(_session.sessionToken, run.sessionToken)) {
+        _session.markExpired();
       }
     }
   }
@@ -923,7 +1001,7 @@ class AutoGrabController extends ChangeNotifier {
   }
 
   bool _current(_Run run) =>
-      _run == run && identical(_session.client, run.client);
+      _run == run && identical(_session.sessionToken, run.sessionToken);
   bool _active(_Run run, [_StageScope? scope]) =>
       _current(run) && !run.cancelled && !(scope?.cancelled ?? false);
 
@@ -982,7 +1060,13 @@ class AutoGrabController extends ChangeNotifier {
       _totalRequests.value++;
       final course = await _session.fetchCourses(keyword);
       if (!_active(run, scope)) return null;
+      final beforeInfo = task._courseInfo;
+      final beforeTarget = task._targetsClass;
       final matches = task._applyCourse(course);
+      if (task._courseInfo != beforeInfo ||
+          task._targetsClass != beforeTarget) {
+        _notifyConfigChanged();
+      }
       _session.markSelectionOpen();
       logStore.info(
         'Course fetched: keyword="$keyword", kchId=${course.kchId}, jxb_count=${course.jxb.length}',
@@ -1078,7 +1162,7 @@ class AutoGrabController extends ChangeNotifier {
       switch (disposition) {
         case GrabErrorDisposition.loginExpired:
           if (!run.loginExpired) {
-            logStore.error('${_session.expiredMessage}，等待请求结束后退出登录…');
+            logStore.error('${_session.expiredMessage}，等待请求结束后停止抢课…');
             run.loginExpired = true;
             cancel();
           }

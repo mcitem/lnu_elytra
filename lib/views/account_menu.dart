@@ -50,8 +50,12 @@ class AccountMenu extends StatelessWidget {
     return PopupMenuButton<_MenuAction>(
       tooltip: mobile
           ? '更多'
+          : session.sessionExpired
+          ? '会话已过期 · 请重新登录'
           : session.isCsvpn
           ? '已登录（CSVPN）· 会话有效'
+          : session.canAutoRelogin
+          ? '已登录 · 已开启自动保活与续登'
           : '已登录 · 会话有效',
       borderRadius: mobile ? null : AppMetrics.controlRadius,
       offset: mobile ? Offset.zero : const Offset(0, 36),
@@ -96,9 +100,12 @@ class AccountMenu extends StatelessWidget {
           child: _MenuItem(icon: Icons.code, label: 'GitHub'),
         ),
         const PopupMenuDivider(),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: _MenuAction.logout,
-          child: _MenuItem(icon: Icons.logout, label: '退出登录'),
+          child: _MenuItem(
+            icon: Icons.logout,
+            label: session.sessionExpired ? '重新登录' : '退出登录',
+          ),
         ),
       ],
       child: mobile ? null : _accountBadge(context),
@@ -124,7 +131,7 @@ class AccountMenu extends StatelessWidget {
               width: 7,
               height: 7,
               decoration: BoxDecoration(
-                color: scheme.success,
+                color: session.sessionExpired ? scheme.error : scheme.success,
                 shape: BoxShape.circle,
               ),
             ),

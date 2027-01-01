@@ -1,6 +1,8 @@
 #include "flutter_window.h"
 #include "web_login.h"
 
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -27,6 +29,13 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   web_login_ = RegisterWebLogin(flutter_controller_->engine()->messenger());
+  power_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "lnu_elytra/power_events",
+          &flutter::StandardMethodCodec::GetInstance());
+  power_notify_ = RegisterSuspendResumeNotification(
+      GetHandle(), DEVICE_NOTIFY_WINDOW_HANDLE);
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -42,6 +51,11 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (power_notify_) {
+    UnregisterSuspendResumeNotification(power_notify_);
+    power_notify_ = nullptr;
+  }
+  power_channel_.reset();
   web_login_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -67,6 +81,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
+      break;
+    case WM_POWERBROADCAST:
+      if ((wparam == PBT_APMRESUMEAUTOMATIC ||
+           wparam == PBT_APMRESUMESUSPEND) &&
+          power_channel_) {
+        power_channel_->InvokeMethod("resumed", nullptr);
+      }
       break;
   }
 

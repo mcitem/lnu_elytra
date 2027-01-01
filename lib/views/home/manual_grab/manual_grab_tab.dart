@@ -15,11 +15,13 @@ import 'teaching_class_tile.dart';
 class ManualGrabTab extends StatefulWidget {
   const ManualGrabTab({
     super.key,
+    this.appSession,
     this.courseLibrary,
     this.onBack,
     this.embedded = false,
   });
 
+  final AppSession? appSession;
   final CourseLibrary? courseLibrary;
   final VoidCallback? onBack;
 
@@ -34,17 +36,40 @@ class _ManualGrabTabState extends State<ManualGrabTab>
   @override
   bool get wantKeepAlive => true;
 
+  AppSession get _session => widget.appSession ?? session;
   CourseLibrary get _library => widget.courseLibrary ?? courseLibrary;
   final _queryCtrl = TextEditingController();
 
   bool _searching = false;
   String? _error;
+  String? _notice;
   Course? _course;
+  int? _courseClientEpoch;
   String _lastQuery = '';
   String? _grabbingDoId;
 
   @override
+  void initState() {
+    super.initState();
+    _session.addListener(_onSessionChanged);
+  }
+
+  void _onSessionChanged() {
+    if (_course == null || _courseClientEpoch == _session.clientEpoch) return;
+    if (!mounted) return;
+    setState(() {
+      _course = null;
+      _courseClientEpoch = null;
+      _grabbingDoId = null;
+      _notice = _session.isLoggedIn
+          ? '会话已自动重登，旧搜索结果已清空，请重新搜索'
+          : null;
+    });
+  }
+
+  @override
   void dispose() {
+    _session.removeListener(_onSessionChanged);
     _queryCtrl.dispose();
     super.dispose();
   }
@@ -55,7 +80,9 @@ class _ManualGrabTabState extends State<ManualGrabTab>
     if (q.isEmpty) {
       setState(() {
         _course = null;
+        _courseClientEpoch = null;
         _lastQuery = '';
+        _notice = null;
         _error = '请输入课程号或教学班号';
       });
       return;
@@ -64,25 +91,28 @@ class _ManualGrabTabState extends State<ManualGrabTab>
     setState(() {
       _searching = true;
       _error = null;
+      _notice = null;
     });
 
     try {
-      final course = await session.fetchCourses(q);
+      final course = await _session.fetchCourses(q);
       if (!mounted) return;
       _library.recordSearch(q);
       setState(() {
         _course = course;
+        _courseClientEpoch = _session.clientEpoch;
         _lastQuery = q;
       });
     } on FError catch (e) {
       if (!mounted) return;
       if (e.kind == FErrorKind.loginFailed) {
-        logStore.error(session.expiredMessage);
-        session.logout();
+        logStore.error(_session.expiredMessage);
+        _session.markExpired();
         return;
       }
       setState(() {
         _course = null;
+        _courseClientEpoch = null;
         _error = switch (e.kind) {
           FErrorKind.notyetStarted => null,
           FErrorKind.jxbNotFound => '未找到「$q」',
@@ -93,6 +123,7 @@ class _ManualGrabTabState extends State<ManualGrabTab>
       if (!mounted) return;
       setState(() {
         _course = null;
+        _courseClientEpoch = null;
         _error = '搜索失败：$e';
       });
     } finally {
@@ -101,18 +132,38 @@ class _ManualGrabTabState extends State<ManualGrabTab>
   }
 
   Future<void> _grab(Course course, Jxb jxb) async {
-    setState(() => _grabbingDoId = jxb.doId);
+    if (_courseClientEpoch != _session.clientEpoch) {
+      setState(() {
+        _course = null;
+        _courseClientEpoch = null;
+        _notice = '会话已自动重登，旧搜索结果已清空，请重新搜索';
+      });
+      return;
+    }
+    setState(() {
+      _grabbingDoId = jxb.doId;
+      _notice = null;
+    });
     try {
-      final resp = await session.selectCourse(
+      final resp = await _session.selectCourse(
         course: course,
         courseDoId: jxb.doId,
+        retryAfterRelogin: false,
       );
       if (!mounted) return;
       _showResult(resp);
+    } on SessionReloggedInException {
+      if (!mounted) return;
+      setState(() {
+        _course = null;
+        _courseClientEpoch = null;
+        _notice = '会话已自动重登，旧搜索结果已清空，请重新搜索';
+      });
+      return;
     } on FError catch (e) {
       if (e.kind == FErrorKind.loginFailed) {
-        logStore.error(session.expiredMessage);
-        session.logout();
+        logStore.error(_session.expiredMessage);
+        _session.markExpired();
         return;
       }
       if (mounted) {
@@ -186,6 +237,14 @@ class _ManualGrabTabState extends State<ManualGrabTab>
               if (_error != null) ...[
                 const SizedBox(height: 8),
                 Text(_error!, style: TextStyle(color: scheme.error)),
+              ] else if (_notice != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _notice!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
               ],
             ],
           ),
@@ -245,6 +304,18 @@ class _ManualGrabTabState extends State<ManualGrabTab>
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Text(_error!, style: TextStyle(color: scheme.error)),
+            ),
+          )
+        else if (_notice != null)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(
+                _notice!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
             ),
           ),
         const SliverToBoxAdapter(child: Divider(height: 1)),
@@ -348,6 +419,7 @@ class _ManualGrabTabState extends State<ManualGrabTab>
                 textAlignVertical: TextAlignVertical.center,
                 onChanged: (_) => setState(() {
                   _error = null;
+                  _notice = null;
                 }),
                 decoration: InputDecoration(
                   hintText: '课程号或教学班号',
@@ -362,7 +434,9 @@ class _ManualGrabTabState extends State<ManualGrabTab>
                               : () => setState(() {
                                   _queryCtrl.clear();
                                   _course = null;
+                                  _courseClientEpoch = null;
                                   _error = null;
+                                  _notice = null;
                                   _lastQuery = '';
                                 }),
                         ),
